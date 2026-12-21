@@ -1,0 +1,907 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["rich>=13.7"]
+# ///
+"""hq: one command for everything you've set up on this Mac.
+
+Your tools and apps (every project in ~/code), the helpers running in the background (launchd
+jobs), dev servers you've left running, and your shell shortcuts, all in one
+place. Pick any of them to run it, tail it, restart it, stop it or open its source.
+New projects, jobs, servers and aliases show up by themselves.
+"""
+import argparse
+import io
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from rich import box
+from rich.console import Console, Group
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+HOME = Path.home()
+UID = os.getuid()
+
+# ---------- your settings, from ~/.config/hq/config.toml (all optional) ----------
+#
+#   code = "~/projects"                # where your projects live (default ~/code)
+#   skip = ["archive"]                 # folders in it that aren't tools
+#   quiet = ["com.example.cleanup"]    # background jobs shown, but never counted as a problem
+#   [icons]                            # an emoji for a project; the rest get one of FUN_ICONS
+#   myapp = "🌞"
+
+CONFIG_FILE = Path(os.environ.get("HQ_CONFIG", HOME / ".config/hq/config.toml"))
+try:
+    CONFIG = tomllib.loads(CONFIG_FILE.read_text())
+except FileNotFoundError:
+    CONFIG = {}
+except (OSError, ValueError) as e:
+    sys.exit(f"hq: couldn't read {CONFIG_FILE}: {e}")
+
+CODE = Path(os.path.expanduser(CONFIG.get("code", "~/code")))
+ICONS = CONFIG.get("icons", {})
+SKIP = set(CONFIG.get("skip", []))
+QUIET = set(CONFIG.get("quiet", []))
+FUN_ICONS = "🦊🚀🎈🧪🪐🎧📮🧭🐙🍄🦉🎲🧩🌈🐝"  # projects without an icon get one of these, always the same one
+HERE = Path(__file__).resolve().parent
+ALIAS_FILES = [HOME / ".zshrc", *sorted(Path(os.environ.get("ZSH_CUSTOM", HOME / ".oh-my-zsh/custom")).glob("*.zsh"))]
+AGENTS = HOME / "Library/LaunchAgents"
+# A process listening on a port counts as a dev server only if it's one of these, so
+# Spotify, AirPlay, editors and the like stay out of the list.
+SERVER_PROGRAMS = re.compile(
+    r"^(python[\d.]*|node|bun|deno|ruby|php|java|go|uvicorn|gunicorn|flask|hugo|jekyll|caddy|nginx|http-server|vite|esbuild)$"
+)
+SHARED_LOG_DIRS = {HOME, HOME / "Library/Logs", Path("/tmp"), Path("/private/tmp")}  # don't sweep these for *.log
+ALIAS_RE = re.compile(r"""^\s*alias\s+([\w.:@+-]+)=(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|(\S+))\s*(?:#.*)?$""")
+BUILTINS = {"cd", "source", ".", "echo", "printf", "exec", "eval", "export", "builtin", "command", "noglob", "sudo"}
+
+
+# ---------- little helpers ----------
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def tilde(p):
+    s = str(p)
+    return "~" + s[len(str(HOME)):] if s.startswith(str(HOME)) else s
+
+
+def ago(ts):
+    s = time.time() - ts
+    if s < 60:
+        return "just now"
+    for unit, n in (("day", 86400), ("hour", 3600), ("min", 60)):
+        if s >= n:
+            k = int(s // n)
+            return f"{k} {unit}{'s' * (k != 1 and unit != 'min')} ago"
+
+
+def every(sec):
+    for unit, n in (("day", 86400), ("hour", 3600), ("min", 60)):
+        if sec >= n and sec % n == 0:
+            k = sec // n
+            return f"every {unit}" if k == 1 else f"every {k} {unit}{'s' * (unit != 'min')}"
+    return f"every {sec}s"
+
+
+def uptime(etime):  # ps etime: [[dd-]hh:]mm:ss
+    days, _, rest = etime.strip().rpartition("-")
+    h, m, s = ([0, 0] + [int(x) for x in rest.split(":")])[-3:]
+    days = int(days or 0)
+    return f"{days}d {h}h" if days else f"{h}h {m}m" if h else f"{m} min" if m else f"{s}s"
+
+
+def tail(path, n):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 32768))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return []
+    if size > 32768:
+        lines = lines[1:]  # the first line is probably cut in half
+    return [l for l in lines if l.strip()][-n:]
+
+
+def inside(path, folder):
+    try:
+        Path(path).resolve().relative_to(folder.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def log_style(line):
+    if re.search(r"\b(ERROR|CRITICAL|Traceback|Exception)\b", line):
+        return "red"
+    if re.search(r"\bWARN(ING)?\b", line):
+        return "yellow"
+    return "dim"
+
+
+def plural(n, word):
+    return f"{n} {word}{'s' * (n != 1)}"
+
+
+# ---------- shortcuts (aliases) ----------
+
+@dataclass
+class Alias:
+    name: str
+    value: str
+    note: str
+    file: Path
+    line: int
+
+    @property
+    def words(self):
+        try:
+            words = shlex.split(os.path.expandvars(self.value))
+        except ValueError:
+            words = os.path.expandvars(self.value).split()
+        return [os.path.expanduser(w) for w in words]
+
+    @property
+    def problem(self):
+        words = self.words
+        if not words:
+            return "empty alias"
+        first = words[0]
+        if "/" in first:
+            if not Path(first).exists():
+                return f"points at something that's gone: {tilde(first)}"
+            if not os.access(first, os.X_OK):
+                return f"can't run {tilde(first)}"
+        elif first not in BUILTINS and not shutil.which(first):
+            return f"{first} isn't installed"
+        for w in words[1:]:
+            if w.startswith("/") and not Path(w).exists():
+                return f"points at something that's gone: {tilde(w)}"
+        return None
+
+
+def read_aliases():
+    """Your own aliases (~/.zshrc and $ZSH_CUSTOM), not the hundreds from oh-my-zsh plugins.
+    Each takes the nearest comment above it, in the same block, as its description."""
+    found = []
+    for f in ALIAS_FILES:
+        try:
+            lines = f.read_text().splitlines()
+        except OSError:
+            continue
+        note = ""
+        for n, raw in enumerate(lines, 1):
+            s = raw.strip()
+            if not s:
+                note = ""
+            elif s.startswith("#"):
+                note = s.lstrip("#").strip(" -") or note
+            elif m := ALIAS_RE.match(raw):
+                value = next(g for g in m.groups()[1:] if g is not None)
+                if m.group(1) != "hq":
+                    found.append(Alias(m.group(1), value, note, f, n))
+    return found
+
+
+# ---------- background helpers (launchd jobs) ----------
+
+@dataclass
+class Job:
+    label: str
+    plist: Path
+    conf: dict
+    info: dict | None  # from `launchctl print`; None when launchd hasn't loaded it
+    name: str = ""
+    up: str | None = None
+
+    @property
+    def pid(self):
+        return int(self.info["pid"]) if self.info and self.info.get("pid", "").isdigit() else None
+
+    @property
+    def status(self):
+        """(light, what's going on in plain words, colour, counts as a problem)"""
+        quiet = self.label in QUIET
+        if not self.info:
+            return ("⚪", "switched off (ignored)", "dim", False) if quiet else ("🔴", "not running: launchd hasn't loaded it", "red", True)
+        if self.pid:
+            return "🟢", f"running for {self.up}" if self.up else "running", "green", False
+        code = self.info.get("last exit code", "")
+        if code and code[0].isdigit() and not code.startswith("0"):
+            return "🔴", f"last run failed (exit {code})", "red", not quiet
+        if self.conf.get("KeepAlive"):
+            return "🟡", "stopped", "yellow", not quiet
+        if code.startswith("0"):
+            return "🟢", "napping between runs · last run went fine", "green", False
+        return "🟢", "waiting for its first run", "green", False
+
+    @property
+    def schedule(self):
+        c, parts = self.conf, []
+        ka = c.get("KeepAlive")
+        if ka is True:
+            parts.append("always on")
+        elif isinstance(ka, dict) and ka:
+            parts.append("always on, comes back if it crashes")
+        if c.get("StartInterval"):
+            parts.append(every(c["StartInterval"]))
+        cal = c.get("StartCalendarInterval")
+        days = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
+        for e in ([cal] if isinstance(cal, dict) else cal or []):
+            when = f"at {e['Hour']:02d}:{e.get('Minute', 0):02d}" if "Hour" in e else f"every hour at :{e.get('Minute', 0):02d}"
+            if "Weekday" in e:
+                when = f"{days[e['Weekday']]}s {when}"
+            elif "Day" in e:
+                when = f"on day {e['Day']} of the month {when}"
+            elif "Hour" in e:
+                when = f"every day {when}"
+            parts.append(when)
+        for p in c.get("WatchPaths", []):
+            parts.append(f"whenever {Path(p).name} changes")
+        if c.get("RunAtLoad") and not ka:
+            parts.append("and at login")
+        return ", ".join(parts) or "only when asked"
+
+    @property
+    def program(self):
+        return self.conf.get("ProgramArguments") or [self.conf.get("Program", "?")]
+
+    @property
+    def folder(self):
+        if wd := self.conf.get("WorkingDirectory"):
+            return Path(wd)
+        for arg in self.program:
+            if arg.startswith(str(CODE) + "/"):
+                return CODE / Path(arg).relative_to(CODE).parts[0]
+        return None
+
+    @property
+    def logs(self):
+        """Its stdout/stderr files, plus any other *.log beside them (some helpers keep their real
+        log next to launchd.log), newest first."""
+        named = [Path(self.conf[k]).expanduser() for k in ("StandardOutPath", "StandardErrorPath") if self.conf.get(k)]
+        found = {p for p in named if p.exists()}
+        for p in named:
+            if p.parent.is_dir() and p.parent not in SHARED_LOG_DIRS:
+                found |= set(p.parent.glob("*.log"))
+        return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+    def belongs_to(self, folder):
+        return any(inside(a, folder) for a in self.program if a.startswith("/")) or (
+            self.conf.get("WorkingDirectory") and inside(self.conf["WorkingDirectory"], folder))
+
+
+def launchctl_info(label):
+    out = run(["launchctl", "print", f"gui/{UID}/{label}"])
+    if not out:
+        return None
+    info = {}
+    for line in out.splitlines():
+        if m := re.match(r"^\t([\w ]+?) = (.*)$", line):  # top level only (one tab)
+            info.setdefault(m.group(1), m.group(2))
+    return info
+
+
+def read_jobs():
+    jobs = []
+    for plist in sorted(AGENTS.glob("*.plist")):
+        try:
+            conf = plistlib.loads(plist.read_bytes())
+        except Exception:
+            continue
+        label = conf.get("Label", plist.stem)
+        jobs.append(Job(label, plist, conf, launchctl_info(label)))
+    pids = [str(j.pid) for j in jobs if j.pid]
+    if pids:
+        ups = dict(line.split(None, 1) for line in run(["ps", "-o", "pid=,etime=", "-p", ",".join(pids)]).splitlines())
+        for j in jobs:
+            if j.pid and str(j.pid) in ups:
+                j.up = uptime(ups[str(j.pid)])
+    return jobs
+
+
+# ---------- dev servers ----------
+
+@dataclass
+class Server:
+    pid: int
+    ports: list
+    program: str
+    args: str
+    up: str
+    cwd: str | None
+
+    @property
+    def url(self):
+        return f"http://localhost:{self.ports[0]}"
+
+    @property
+    def command(self):
+        words = self.args.split()
+        return " ".join([Path(words[0]).name, *words[1:]]) if words else self.program
+
+
+def read_servers():
+    ports, pid = {}, None
+    for line in run(["lsof", "-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-u", str(UID), "-Fpn"]).splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid:
+            port = line.rsplit(":", 1)[-1]
+            if port.isdigit():
+                ports.setdefault(pid, set()).add(int(port))
+    if not ports:
+        return []
+    pids = ",".join(map(str, ports))
+    comm, args, cwds = {}, {}, {}
+    for line in run(["ps", "-o", "pid=,etime=,comm=", "-p", pids]).splitlines():
+        p, et, c = line.split(None, 2)
+        comm[int(p)] = (et, Path(c).name)
+    for line in run(["ps", "-o", "pid=,args=", "-p", pids]).splitlines():
+        p, _, a = line.strip().partition(" ")
+        args[int(p)] = a.strip()
+    pid = None
+    for line in run(["lsof", "-a", "-p", pids, "-d", "cwd", "-Fpn"]).splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid:
+            cwds[pid] = line[1:]
+    servers = []
+    for p, ps in ports.items():
+        et, name = comm.get(p, ("0:00", "?"))
+        if SERVER_PROGRAMS.match(name):
+            servers.append(Server(p, sorted(ps), name, args.get(p, name), uptime(et), cwds.get(p)))
+    return sorted(servers, key=lambda s: s.ports[0])
+
+
+# ---------- your tools (projects in ~/code) ----------
+
+@dataclass
+class Tool:
+    name: str
+    folder: Path
+    about: str
+    command: str | None = None  # what you type to start it
+    app: Path | None = None
+    jobs: list = field(default_factory=list)
+    aliases: list = field(default_factory=list)
+    last_change: float | None = None
+    unsaved: int = 0
+
+    @property
+    def icon(self):
+        return ICONS.get(self.name) or FUN_ICONS[zlib.crc32(self.name.encode()) % len(FUN_ICONS)]
+
+    @property
+    def launch(self):
+        """Shell command to start it, or None."""
+        if self.command:
+            # `zsh -c` doesn't read ~/.zshrc, so an alias name means nothing there: run what it stands for.
+            alias = next((a for a in self.aliases if a.name == self.command), None)
+            return alias.value if alias else self.command
+        if self.app:
+            return f"open {shlex.quote(str(self.app))}"
+        return None
+
+    @property
+    def is_app(self):
+        """Apps are things you open (a Mac app of the same name) or that run by themselves
+        (only background helpers); tools are things you type."""
+        return bool(self.app) or (not self.command and bool(self.jobs))
+
+    @property
+    def how(self):
+        if self.command:
+            return f"$ {self.command}" + (f"  (opens {self.app.name})" if self.app else "")
+        if self.app:
+            return f"open {self.app.name}"
+        if self.jobs:
+            return "runs by itself in the background"
+        return "no command yet"
+
+
+def project_dirs():
+    for d in sorted(CODE.iterdir(), key=lambda p: p.name.lower()):
+        if not d.is_dir() or d.name.startswith(".") or d.name in SKIP:
+            continue
+        marker = any((d / m).exists() for m in ("README.md", "package.json", "pyproject.toml", ".git"))
+        if marker:
+            yield d
+        else:  # a folder of tools, like ~/code/tools
+            yield from sorted((x for x in d.iterdir() if x.is_dir() and not x.name.startswith(".")), key=lambda p: p.name.lower())
+
+
+def describe(folder):
+    readme = folder / "README.md"
+    if readme.exists():
+        for line in readme.read_text(errors="replace").splitlines():
+            s = line.strip()
+            if not s or line.startswith("    ") or s.startswith(("#", "[![", "![", "<", ">", "```", "|", "- ", "* ", "http")):
+                continue
+            s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s).replace("**", "").replace("`", "")
+            m = re.match(r"(.+?[.!?])(\s|$)", s)
+            return m.group(1) if m else s
+    try:
+        return json.loads((folder / "package.json").read_text()).get("description", "")
+    except (OSError, ValueError):
+        pass
+    try:
+        return tomllib.loads((folder / "pyproject.toml").read_text()).get("project", {}).get("description", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def commands_on_path():
+    """Commands on your PATH that are links into a project (like one from `npm link`)."""
+    found = {}
+    for d in os.environ.get("PATH", "").split(":"):
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_symlink() and e.name not in found:
+                try:
+                    target = Path(e.path).resolve()
+                except OSError:
+                    continue
+                if inside(target, CODE):
+                    found[e.name] = target
+    return found
+
+
+def git_activity(folder):
+    if not (folder / ".git").exists():
+        return None, 0
+    last = run(["git", "-C", str(folder), "log", "-1", "--format=%ct"]).strip()
+    dirty = run(["git", "--no-optional-locks", "-C", str(folder), "status", "--porcelain"]).splitlines()
+    return (int(last) if last.isdigit() else None), len(dirty)
+
+
+def read_tools(jobs, aliases):
+    on_path = commands_on_path()
+    apps = {a.stem.lower(): a for a in Path("/Applications").glob("*.app")}
+    tools = []
+    for folder in project_dirs():
+        if folder.resolve() == HERE:
+            continue  # that's me
+        t = Tool(folder.name, folder, describe(folder))
+        t.app = apps.get(folder.name.lower())
+        t.aliases = [a for a in aliases if any(inside(w, folder) for w in a.words if w.startswith("/"))
+                     or (t.app and str(t.app) in a.words)]
+        cmds = [name for name, target in on_path.items() if inside(target, folder)]
+        t.command = cmds[0] if cmds else (t.aliases[0].name if t.aliases else None)
+        t.jobs = [j for j in jobs if j.belongs_to(folder)]
+        t.last_change, t.unsaved = git_activity(folder)
+        tools.append(t)
+    return tools
+
+
+def name_jobs(jobs, tools):
+    """com.myapp.watcher → "myapp watcher"; local.my-tool.probe → "mt probe" if my-tool's command is mt."""
+    by_folder = {t.name.lower(): t for t in tools}
+    for j in jobs:
+        parts = [p for p in j.label.split(".") if p not in ("com", "local", "org", "io", "net", "dev", "app", "me", "co")]
+        named = []
+        for p in parts:
+            t = by_folder.get(p.lower())
+            named.append((t.command if t and t.command and not t.app else t.name) if t else p)
+        j.name = " ".join(named) or j.label
+
+
+# ---------- gathering it all ----------
+
+@dataclass
+class World:
+    tools: list
+    jobs: list
+    servers: list
+    shortcuts: list  # aliases that aren't already a tool's command
+
+    @property
+    def problems(self):
+        return [f"{j.name}: {j.status[1]}" for j in self.jobs if j.status[3]] + [
+            f"{a.name}: {a.problem}" for a in self.shortcuts if a.problem] + [
+            f"{t.name}: {a.problem}" for t in self.tools for a in t.aliases if a.problem]
+
+    @property
+    def counts(self):
+        apps = sum(t.is_app for t in self.tools)
+        return " · ".join([plural(len(self.tools) - apps, "tool"), plural(apps, "app"), plural(len(self.jobs), "helper"),
+                           plural(len(self.servers), "server"), plural(len(self.shortcuts), "shortcut")])
+
+
+def gather():
+    aliases, jobs = read_aliases(), read_jobs()
+    tools = read_tools(jobs, aliases)
+    name_jobs(jobs, tools)
+    used = {id(a) for t in tools for a in t.aliases}
+    return World(tools, jobs, read_servers(), [a for a in aliases if id(a) not in used])
+
+
+# ---------- how things look ----------
+
+def greeting():
+    h = datetime.now().hour
+    return "Burning the midnight oil" if h < 5 else "Good morning" if h < 12 else "Good afternoon" if h < 18 else "Good evening"
+
+
+def dot_join(bits):
+    line = Text()
+    for i, (txt, style) in enumerate(bits):
+        line.append("  ·  " if i else "", style="dim")
+        line.append(txt, style=style)
+    return line
+
+
+STAMP = re.compile(r"^\[?(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)[\d:.,]*\]?\s*")
+
+
+def tidy_log(line):
+    """A log line without its timestamp and logger noise: "warning: Could not update…"."""
+    line = STAMP.sub("", line.strip())
+    line = re.sub(r"^(INFO|DEBUG)\s+[\w.]+:\s*", "", line)
+    return re.sub(r"^(WARNING|ERROR|CRITICAL)\s+[\w.]+:\s*", lambda m: f"{m.group(1).lower()}: ", line)
+
+
+def short_log(line):
+    line = tidy_log(line)
+    return line if len(line) <= 90 else line[:89] + "…"
+
+
+def log_text(line):
+    """For the preview: "21 Dec 01:02  warning: Could not update…", coloured by how bad it is."""
+    style = log_style(line)
+    m = STAMP.match(line.strip())
+    when = datetime(*map(int, m.groups())).strftime("%-d %b %H:%M  ") if m else ""
+    return Text(when, style="dim") + Text(tidy_log(line), style="" if style == "dim" else style)
+
+
+def tool_rows(t):
+    bits = [(t.how, "cyan")]
+    for j in t.jobs:
+        light, _, colour, _ = j.status
+        bits.append((f"{light} {j.name}", colour))
+    if t.last_change:
+        bits.append((f"last commit {ago(t.last_change)}", "dim"))
+    if t.unsaved:
+        bits.append((f"✏️  {plural(t.unsaved, 'uncommitted change')}", "yellow"))
+    return [(t.icon, Text(t.name + " ", style="bold magenta"), Text(t.about or "(no description yet)")),
+            ("", "", dot_join(bits))]
+
+
+def job_rows(j):
+    light, words, colour, _ = j.status
+    rows = [(light, Text(j.name + " ", style="bold blue"), dot_join([(words, colour), (j.schedule, "dim")]))]
+    if j.logs:
+        last = tail(j.logs[0], 1)
+        when = f"log {ago(j.logs[0].stat().st_mtime)}: "
+        said = (Text(f"“{short_log(last[0])}”", style=log_style(last[0])) if last
+                else Text("nothing in it, so no news is good news", style="dim"))
+        rows.append(("", "", Text("📜 " + when, style="dim") + said))
+    elif j.label not in QUIET:
+        rows.append(("", "", Text("📜 doesn't keep a log", style="dim")))
+    return rows
+
+
+def server_rows(s):
+    return [("🟢", Text(f"localhost:{s.ports[0]} ", style="bold green"),
+             dot_join([(s.command, ""), (f"in {tilde(s.cwd or '?')}", "dim"), (f"up {s.up}", "dim")]))]
+
+
+def shortcut_rows(a, same_note_as_above):
+    bad = a.problem
+    note = Text(f"  ✗ {bad}", style="red") if bad else Text("  〃" if same_note_as_above else f"  {a.note}", style="dim italic") if a.note else Text("")
+    return [("✗" if bad else "⚡", Text(a.name + " ", style="bold yellow"), Text(a.value) + note)]
+
+
+def section(title, colour, rows, empty):
+    if rows:
+        body = Table.grid(padding=(0, 1))
+        body.add_column(no_wrap=True)
+        body.add_column(no_wrap=True)
+        body.add_column(overflow="fold")
+        for r in rows:
+            body.add_row(*r)
+    else:
+        body = Text(empty, style="dim")
+    return Panel(body, title=Text(f" {title} ", style=f"bold {colour}"), title_align="left", border_style=colour,
+                 box=box.ROUNDED, padding=(0, 1))
+
+
+def overview(console):
+    w = gather()
+    problems = w.problems
+    mood = (Text(f"⚠️  {plural(len(problems), 'thing')} could use a look: ", style="bold red") + Text("; ".join(problems), style="red")
+            if problems else Text("✨ Everything looks happy.", style="bold green"))
+    console.print(Panel(Group(Text.assemble(("🏰 hq", "bold"), (f"   {greeting()}! Here's everything you've got going on.", "")),
+                              Text(w.counts, style="dim"), mood),
+                        box=box.DOUBLE, border_style="bright_blue", padding=(0, 1)))
+    rows = lambda groups: [r for g in groups for r in g]  # noqa: E731
+    notes = [None] + [a.note for a in w.shortcuts]
+    console.print(section("🧰 Your tools", "magenta", rows(tool_rows(t) for t in w.tools if not t.is_app), "No command-line tools yet."))
+    console.print(section("📱 Your apps", "cyan", rows(tool_rows(t) for t in w.tools if t.is_app), "No apps yet."))
+    console.print(section("🤖 Background helpers", "blue", rows(job_rows(j) for j in w.jobs), "Nothing runs in the background."))
+    console.print(section("🌐 Running servers", "green", rows(server_rows(s) for s in w.servers), "💤 Nothing running. All quiet."))
+    console.print(section("⚡ Shortcuts", "yellow", rows(shortcut_rows(a, a.note == notes[i]) for i, a in enumerate(w.shortcuts)),
+                          "No other aliases."))
+    console.print(Text("  Type hq on its own to pick any of these and go. 🚀", style="dim"))
+    return bool(problems)
+
+
+def preview(kind, o, width):
+    buf = io.StringIO()
+    c = Console(file=buf, force_terminal=True, width=width, highlight=False)
+    facts = Table(box=None, show_header=False, padding=(0, 1), pad_edge=False)
+    facts.add_column(style="dim", no_wrap=True)
+    facts.add_column(overflow="fold")
+    if kind == "tool":
+        c.print(Text.assemble((f"{o.icon} ", ""), (o.name, "bold magenta")))
+        c.print(Text(o.about or "(no description in its README)", style="italic"))
+        c.print()
+        facts.add_row("start it", o.how)
+        facts.add_row("folder", tilde(o.folder))
+        for j in o.jobs:
+            facts.add_row("helper", f"{j.status[0]} {j.name}: {j.status[1]}")
+        if o.last_change:
+            facts.add_row("last commit", ago(o.last_change))
+        if o.unsaved:
+            facts.add_row("uncommitted", plural(o.unsaved, "change"))
+        for a in o.aliases:
+            facts.add_row("alias", f"{a.name} → {a.value}" + (f"  ({a.problem})" if a.problem else ""))
+        c.print(facts)
+        c.print(Text("\n⏎ start it   ^E open the folder in VS Code", style="dim"))
+    elif kind == "job":
+        light, words, colour, _ = o.status
+        c.print(Text.assemble((f"{light} ", ""), (o.name, "bold")))
+        c.print(Text(words, style=colour))
+        c.print()
+        facts.add_row("runs", o.schedule)
+        if o.pid:
+            facts.add_row("process", str(o.pid))
+        if o.info:
+            facts.add_row("started", f"{plural(int(o.info.get('runs', '0') or 0), 'time')} since login")
+        facts.add_row("command", tilde(shlex.join(o.program)))
+        if o.folder:
+            facts.add_row("folder", tilde(o.folder))
+        facts.add_row("launchd", f"{o.label}  ({tilde(o.plist)})")
+        for log in o.logs:
+            facts.add_row("log", f"{tilde(log)}  ({ago(log.stat().st_mtime)})")
+        c.print(facts)
+        if o.logs:
+            c.print(Text(f"\n📜 latest from {o.logs[0].name}", style="bold"))
+            for line in tail(o.logs[0], 20):
+                c.print(log_text(line), overflow="fold")
+        c.print(Text("\n⏎ watch the log   ^R restart   ^X stop   ^E open its folder", style="dim"))
+    elif kind == "server":
+        c.print(Text.assemble(("🟢 ", ""), (o.url, "bold green")))
+        c.print()
+        facts.add_row("command", tilde(o.args))
+        facts.add_row("folder", tilde(o.cwd or "?"))
+        facts.add_row("process", str(o.pid))
+        facts.add_row("up for", o.up)
+        c.print(facts)
+        c.print(Text("\n⏎ open in the browser   ^X stop it", style="dim"))
+    else:
+        bad = o.problem
+        c.print(Text.assemble(("⚡ ", ""), (o.name, "bold yellow")))
+        if o.note:
+            c.print(Text(o.note, style="italic"))
+        if bad:
+            c.print(Text(f"✗ {bad}", style="red"))
+        c.print()
+        facts.add_row("runs", o.value)
+        facts.add_row("set in", f"{tilde(o.file)}, line {o.line}")
+        c.print(facts)
+        c.print(Text("\n⏎ run it   ^E jump to where it's set", style="dim"))
+    return buf.getvalue()
+
+
+# ---------- doing things ----------
+
+def edit(path, line=None):
+    target = f"{path}:{line}" if line else str(path)
+    if shutil.which("code"):
+        subprocess.run(["code", "-g", target])
+    elif os.environ.get("EDITOR"):
+        subprocess.run([*shlex.split(os.environ["EDITOR"]), *([f"+{line}"] if line else []), str(path)])
+    else:
+        subprocess.run(["open", str(path)])
+
+
+def confirm(question):
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def follow(job):
+    if not job.logs:
+        print(f"{job.name} doesn't keep a log.")
+        time.sleep(1.5)
+        return
+    log = job.logs[0]
+    print(f"\033[2m📜 Watching {tilde(log)}. Ctrl-C to go back.\033[0m")
+    try:
+        subprocess.run(["tail", "-n", "40", "-F", str(log)])
+    except KeyboardInterrupt:
+        pass
+
+
+def restart(job):
+    target = f"gui/{UID}/{job.label}"
+    if job.info:
+        cmd, done = ["launchctl", "kickstart", "-k", target], f"🔄 Restarted {job.name}."
+    else:
+        cmd, done = ["launchctl", "bootstrap", f"gui/{UID}", str(job.plist)], f"▶️  Started {job.name}."
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    print(done if r.returncode == 0 else f"Couldn't: {(r.stderr or r.stdout).strip()}")
+    return r.returncode == 0
+
+
+def stop(job):
+    if not job.info:
+        print(f"{job.name} isn't running.")
+        return
+    if confirm(f"Stop {job.name}? It stays off until you log in again, or press ^R on it here."):
+        r = subprocess.run(["launchctl", "bootout", f"gui/{UID}/{job.label}"], capture_output=True, text=True)
+        print("⏹️  Stopped." if r.returncode == 0 else f"Couldn't: {r.stderr.strip()}")
+
+
+def kill(server):
+    if confirm(f"Stop the server on localhost:{server.ports[0]} ({server.command})?"):
+        try:
+            os.kill(server.pid, 15)
+            print("⏹️  Stopped.")
+        except OSError as e:
+            print(f"Couldn't: {e}")
+
+
+def find_job(name):
+    w = gather()
+    hits = [j for j in w.jobs if name.lower() in f"{j.name} {j.label}".lower()]
+    if len(hits) != 1:
+        options = ", ".join(j.name for j in (hits or w.jobs))
+        sys.exit(f"hq: {'no' if not hits else 'more than one'} helper matches '{name}'. Try one of: {options}")
+    return hits[0]
+
+
+def hand_over(command):
+    print(f"\033[2m→ {command}\033[0m")
+    os.execvp("zsh", ["zsh", "-c", command])  # hq ends here and the command takes the terminal
+
+
+# ---------- the picker ----------
+
+def paint(text, style):
+    codes = {"red": "31", "green": "32", "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36", "dim": "2", "bold": "1"}
+    return f"\033[{codes[style]}m{text}\033[0m"
+
+
+def picker_line(kind, o, pad):
+    if kind == "tool":
+        status = "".join(j.status[0] for j in o.jobs)
+        extra = f"  {paint('✏️ ' + str(o.unsaved), 'yellow')}" if o.unsaved else ""
+        return f"{'📱' if o.is_app else '🧰'} {o.icon} {paint(f'{o.name:<{pad}}', 'magenta')} {o.about if len(o.about) <= 60 else o.about[:59] + '…'}  {paint(o.how, 'cyan')} {status}{extra}"
+    if kind == "job":
+        light, words, colour, _ = o.status
+        return f"🤖 {light} {paint(f'{o.name:<{pad}}', 'blue')} {paint(words, colour)} {paint('· ' + o.schedule, 'dim')}"
+    if kind == "server":
+        port = f":{o.ports[0]}"
+        return f"🌐 🟢 {paint(f'{port:<{pad}}', 'green')} {o.command} {paint(f'· {tilde(o.cwd or chr(63))} · up {o.up}', 'dim')}"
+    bad = o.problem
+    tail_ = paint(bad, "red") if bad else paint(o.note, "dim")
+    return f"⚡ {'✗ ' if bad else '  '} {paint(f'{o.name:<{pad}}', 'yellow')} {o.value}  {tail_}"
+
+
+def pick():
+    width = max(40, shutil.get_terminal_size().columns // 2 - 4)
+    message = ""
+    while True:
+        w = gather()
+        items = ([("tool", t) for t in w.tools if not t.is_app] + [("tool", t) for t in w.tools if t.is_app] + [("job", j) for j in w.jobs]
+                 + [("server", s) for s in w.servers] + [("alias", a) for a in w.shortcuts])
+        pad = max([len(t.name) for t in w.tools] + [len(j.name) for j in w.jobs] + [len(a.name) for a in w.shortcuts] + [6])
+        lines = [f"{i}\t{picker_line(kind, o, pad)}" for i, (kind, o) in enumerate(items)]
+
+        problems = w.problems
+        mood = paint(f"⚠️  {plural(len(problems), 'thing')} could use a look", "red") if problems else paint("✨ all happy", "green")
+        header = (f"🏰 {paint('hq', 'bold')}  {paint(w.counts, 'dim')}  {mood}\n"
+                  + paint("⏎ go   ^R restart   ^X stop   ^E open source   type to search   esc to leave", "dim"))
+        if message:
+            header += f"\n{message}"
+
+        with tempfile.TemporaryDirectory(prefix="hq-") as tmp:
+            for i, (kind, o) in enumerate(items):
+                Path(tmp, str(i)).write_text(preview(kind, o, width))
+            r = subprocess.run(
+                ["fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--height=90%",
+                 "--expect=ctrl-r,ctrl-x,ctrl-e", "--prompt=🔎 ", "--pointer=▶", f"--header={header}",
+                 "--header-first", "--border=rounded", "--border-label= 🏰 hq ",
+                 "--preview", f"command cat {shlex.quote(tmp)}/{{1}}", "--preview-window=right,50%,wrap,border-rounded"],
+                input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+            )
+        if r.returncode != 0:  # esc or ctrl-c
+            print(paint("👋 See you!", "dim"))
+            return
+        key, _, chosen = r.stdout.partition("\n")
+        kind, o = items[int(chosen.split("\t", 1)[0])]
+        message = ""
+
+        if kind == "tool":
+            if key == "ctrl-e" or (not key and not o.launch):
+                edit(o.folder)
+                message = paint(f"📂 Opened {o.name} in your editor", "dim")
+            elif not key:
+                hand_over(o.launch)
+            else:
+                message = paint("^R and ^X are for background helpers and servers.", "yellow")
+        elif kind == "job":
+            if not key:
+                follow(o)
+            elif key == "ctrl-r":
+                restart(o)
+                time.sleep(1)
+            elif key == "ctrl-x":
+                stop(o)
+                time.sleep(0.5)
+            else:
+                edit(o.folder or o.plist)
+        elif kind == "server":
+            if not key:
+                subprocess.run(["open", o.url])
+                message = paint(f"🌐 Opened {o.url}", "dim")
+            elif key == "ctrl-x":
+                kill(o)
+                time.sleep(0.5)
+            elif key == "ctrl-e":
+                edit(o.cwd or HOME)
+        else:
+            if not key:
+                hand_over(o.value)
+            elif key == "ctrl-e":
+                edit(o.file, o.line)
+            else:
+                message = paint("^R and ^X are for background helpers and servers.", "yellow")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="hq", description="Your tools, apps, background helpers, servers and shortcuts in one place.")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("ls", help="show everything and exit (exit status 1 if something needs a look)")
+    sub.add_parser("logs", help="watch a background helper's log").add_argument("helper", help="any part of its name, e.g. journal")
+    sub.add_parser("restart", help="restart (or start) a background helper").add_argument("helper", help="any part of its name")
+    a = p.parse_args()
+
+    if a.cmd == "logs":
+        follow(find_job(a.helper))
+    elif a.cmd == "restart":
+        sys.exit(0 if restart(find_job(a.helper)) else 1)
+    elif a.cmd == "ls" or not (sys.stdin.isatty() and sys.stdout.isatty()) or not shutil.which("fzf"):
+        sys.exit(1 if overview(Console(highlight=False)) else 0)
+    else:
+        pick()
+
+
+if __name__ == "__main__":
+    main()
