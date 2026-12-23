@@ -5,7 +5,7 @@
 # ///
 """hq: one command for everything you've set up on this Mac.
 
-Your tools and apps (every project in ~/code), the helpers running in the background (launchd
+Your tools, apps and Claude plugins (every project in ~/code), the helpers running in the background (launchd
 jobs), dev servers you've left running, and your shell shortcuts, all in one
 place. Pick any of them to run it, tail it, restart it, stop it or open its source.
 New projects, jobs, servers and aliases show up by themselves.
@@ -68,6 +68,7 @@ SERVER_PROGRAMS = re.compile(
 )
 SHARED_LOG_DIRS = {HOME, HOME / "Library/Logs", Path("/tmp"), Path("/private/tmp")}  # don't sweep these for *.log
 ALIAS_RE = re.compile(r"""^\s*alias\s+([\w.:@+-]+)=(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|(\S+))\s*(?:#.*)?$""")
+CLAUDE = "#D97757"  # Claude's orange, for the ✻ section
 BUILTINS = {"cd", "source", ".", "echo", "printf", "exec", "eval", "export", "builtin", "command", "noglob", "sudo"}
 
 
@@ -386,6 +387,8 @@ class Tool:
     aliases: list = field(default_factory=list)
     last_change: float | None = None
     unsaved: int = 0
+    site: str | None = None    # a web page: where it lives (its GitHub Pages address, or its index.html)
+    claude: str | None = None  # a Claude Code plugin or skill: which of the two
 
     @property
     def icon(self):
@@ -394,26 +397,38 @@ class Tool:
     @property
     def launch(self):
         """Shell command to start it, or None."""
+        if self.claude:
+            return None  # Claude Code loads it; ⏎ opens its folder instead
         if self.command:
             # `zsh -c` doesn't read ~/.zshrc, so an alias name means nothing there: run what it stands for.
             alias = next((a for a in self.aliases if a.name == self.command), None)
             return alias.value if alias else self.command
         if self.app:
             return f"open {shlex.quote(str(self.app))}"
+        if self.site:
+            return f"open {shlex.quote(self.site)}"
         return None
 
     @property
-    def is_app(self):
-        """Apps are things you open (a Mac app of the same name) or that run by themselves
-        (only background helpers); tools are things you type."""
-        return bool(self.app) or (not self.command and bool(self.jobs))
+    def kind(self):
+        """claude: a Claude Code plugin or skill. app: something you open (a Mac app of the same name or a
+        web page) or that runs by itself (only background helpers). tool: a command you type in the terminal."""
+        if self.claude:
+            return "claude"
+        if self.app or (not self.command and (self.site or self.jobs)):
+            return "app"
+        return "tool"
 
     @property
     def how(self):
+        if self.claude:
+            return self.claude
         if self.command:
             return f"$ {self.command}" + (f"  (opens {self.app.name})" if self.app else "")
         if self.app:
             return f"open {self.app.name}"
+        if self.site:
+            return f"opens {self.site.removeprefix('https://')}"
         if self.jobs:
             return "runs by itself in the background"
         return "no command yet"
@@ -448,6 +463,35 @@ def describe(folder):
         return tomllib.loads((folder / "pyproject.toml").read_text()).get("project", {}).get("description", "")
     except (OSError, ValueError):
         return ""
+
+
+def claude_kind(folder):
+    """'Claude Code plugin' / 'Claude skill' if the project is one, else None."""
+    manifest = folder / ".claude-plugin/plugin.json"
+    if manifest.exists():
+        try:
+            version = json.loads(manifest.read_text()).get("version")
+        except (OSError, ValueError):
+            version = None
+        return "Claude Code plugin" + (f" v{version}" if version else "")
+    if (folder / "SKILL.md").exists() or any(folder.glob("skills/*/SKILL.md")):
+        return "Claude skill"
+    return None
+
+
+def web_address(folder):
+    """Where a web page project lives: its custom domain, its GitHub Pages address, or else its index.html."""
+    if not (folder / "index.html").exists():
+        return None
+    cname = folder / "CNAME"
+    if cname.exists() and (domain := cname.read_text().strip()):
+        return f"https://{domain}/"
+    if (folder / ".git").exists():
+        remote = run(["git", "-C", str(folder), "remote", "get-url", "origin"]).strip()
+        if m := re.search(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?/?$", remote):
+            owner, repo = m.groups()
+            return f"https://{owner}.github.io/" + ("" if repo.lower() == f"{owner}.github.io".lower() else f"{repo}/")
+    return (folder / "index.html").as_uri()
 
 
 def commands_on_path():
@@ -491,6 +535,9 @@ def read_tools(jobs, aliases):
         cmds = [name for name, target in on_path.items() if inside(target, folder)]
         t.command = cmds[0] if cmds else (t.aliases[0].name if t.aliases else None)
         t.jobs = [j for j in jobs if j.belongs_to(folder)]
+        t.claude = claude_kind(folder)
+        if not t.claude and not t.command and not t.app:
+            t.site = web_address(folder)
         t.last_change, t.unsaved = git_activity(folder)
         tools.append(t)
     return tools
@@ -525,8 +572,9 @@ class World:
 
     @property
     def counts(self):
-        apps = sum(t.is_app for t in self.tools)
-        return " · ".join([plural(len(self.tools) - apps, "tool"), plural(apps, "app"), plural(len(self.jobs), "helper"),
+        kinds = [t.kind for t in self.tools]
+        return " · ".join([plural(kinds.count("tool"), "tool"), plural(kinds.count("app"), "app"),
+                           plural(kinds.count("claude"), "Claude plugin"), plural(len(self.jobs), "helper"),
                            plural(len(self.servers), "server"), plural(len(self.shortcuts), "shortcut")])
 
 
@@ -585,7 +633,7 @@ def tool_rows(t):
         bits.append((f"last commit {ago(t.last_change)}", "dim"))
     if t.unsaved:
         bits.append((f"✏️  {plural(t.unsaved, 'uncommitted change')}", "yellow"))
-    return [(t.icon, Text(t.name + " ", style="bold magenta"), Text(t.about or "(no description yet)")),
+    return [(t.icon, Text(t.name + " ", style=f"bold {CLAUDE if t.kind == 'claude' else 'magenta'}"), Text(t.about or "(no description yet)")),
             ("", "", dot_join(bits))]
 
 
@@ -638,8 +686,10 @@ def overview(console):
                         box=box.DOUBLE, border_style="bright_blue", padding=(0, 1)))
     rows = lambda groups: [r for g in groups for r in g]  # noqa: E731
     notes = [None] + [a.note for a in w.shortcuts]
-    console.print(section("🧰 Your tools", "magenta", rows(tool_rows(t) for t in w.tools if not t.is_app), "No command-line tools yet."))
-    console.print(section("📱 Your apps", "cyan", rows(tool_rows(t) for t in w.tools if t.is_app), "No apps yet."))
+    console.print(section("🧰 Your tools", "magenta", rows(tool_rows(t) for t in w.tools if t.kind == "tool"), "No command-line tools yet."))
+    console.print(section("📱 Your apps", "cyan", rows(tool_rows(t) for t in w.tools if t.kind == "app"), "No apps yet."))
+    console.print(section("✻ Claude skills & plugins", CLAUDE, rows(tool_rows(t) for t in w.tools if t.kind == "claude"),
+                          "No Claude skills or plugins yet."))
     console.print(section("🤖 Background helpers", "blue", rows(job_rows(j) for j in w.jobs), "Nothing runs in the background."))
     console.print(section("🌐 Running servers", "green", rows(server_rows(s) for s in w.servers), "💤 Nothing running. All quiet."))
     console.print(section("⚡ Shortcuts", "yellow", rows(shortcut_rows(a, a.note == notes[i]) for i, a in enumerate(w.shortcuts)),
@@ -655,10 +705,10 @@ def preview(kind, o, width):
     facts.add_column(style="dim", no_wrap=True)
     facts.add_column(overflow="fold")
     if kind == "tool":
-        c.print(Text.assemble((f"{o.icon} ", ""), (o.name, "bold magenta")))
+        c.print(Text.assemble((f"{o.icon} ", ""), (o.name, f"bold {CLAUDE if o.kind == 'claude' else 'magenta'}")))
         c.print(Text(o.about or "(no description in its README)", style="italic"))
         c.print()
-        facts.add_row("start it", o.how)
+        facts.add_row("what it is" if o.claude else "open it" if o.site else "start it", o.how)
         facts.add_row("folder", tilde(o.folder))
         for j in o.jobs:
             facts.add_row("helper", f"{j.status[0]} {j.name}: {j.status[1]}")
@@ -669,7 +719,9 @@ def preview(kind, o, width):
         for a in o.aliases:
             facts.add_row("alias", f"{a.name} → {a.value}" + (f"  ({a.problem})" if a.problem else ""))
         c.print(facts)
-        c.print(Text("\n⏎ start it   ^E open the folder in VS Code", style="dim"))
+        go = ("⏎ open the folder in VS Code" if not o.launch else
+              f"⏎ {'open it in the browser' if o.site and not o.command else 'start it'}   ^E open the folder in VS Code")
+        c.print(Text(f"\n{go}", style="dim"))
     elif kind == "job":
         light, words, colour, _ = o.status
         c.print(Text.assemble((f"{light} ", ""), (o.name, "bold")))
@@ -794,7 +846,7 @@ def hand_over(command):
 # ---------- the picker ----------
 
 def paint(text, style):
-    codes = {"red": "31", "green": "32", "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36", "dim": "2", "bold": "1"}
+    codes = {"claude": "38;2;217;119;87", "red": "31", "green": "32", "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36", "dim": "2", "bold": "1"}
     return f"\033[{codes[style]}m{text}\033[0m"
 
 
@@ -802,7 +854,8 @@ def picker_line(kind, o, pad):
     if kind == "tool":
         status = "".join(j.status[0] for j in o.jobs)
         extra = f"  {paint('✏️ ' + str(o.unsaved), 'yellow')}" if o.unsaved else ""
-        return f"{'📱' if o.is_app else '🧰'} {o.icon} {paint(f'{o.name:<{pad}}', 'magenta')} {o.about if len(o.about) <= 60 else o.about[:59] + '…'}  {paint(o.how, 'cyan')} {status}{extra}"
+        mark = {"tool": "🧰", "app": "📱", "claude": paint("✻ ", "claude")}[o.kind]
+        return f"{mark} {o.icon} {paint(f'{o.name:<{pad}}', 'claude' if o.kind == 'claude' else 'magenta')} {o.about if len(o.about) <= 60 else o.about[:59] + '…'}  {paint(o.how, 'cyan')} {status}{extra}"
     if kind == "job":
         light, words, colour, _ = o.status
         return f"🤖 {light} {paint(f'{o.name:<{pad}}', 'blue')} {paint(words, colour)} {paint('· ' + o.schedule, 'dim')}"
@@ -819,7 +872,7 @@ def pick():
     message = ""
     while True:
         w = gather()
-        items = ([("tool", t) for t in w.tools if not t.is_app] + [("tool", t) for t in w.tools if t.is_app] + [("job", j) for j in w.jobs]
+        items = ([("tool", t) for k in ("tool", "app", "claude") for t in w.tools if t.kind == k] + [("job", j) for j in w.jobs]
                  + [("server", s) for s in w.servers] + [("alias", a) for a in w.shortcuts])
         pad = max([len(t.name) for t in w.tools] + [len(j.name) for j in w.jobs] + [len(a.name) for a in w.shortcuts] + [6])
         lines = [f"{i}\t{picker_line(kind, o, pad)}" for i, (kind, o) in enumerate(items)]
